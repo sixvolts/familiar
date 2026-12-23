@@ -1190,9 +1190,11 @@
         cache: {},
     };
 
+    // Resolves to null when the fetch failed, so a refresh can tell that
+    // from an empty list.
     async function fetchCategoryChildren(category) {
         const helpers = window.familiarAppHelpers;
-        if (!helpers || !helpers.apiJSON) return { kind: "flat", items: [] };
+        if (!helpers || !helpers.apiJSON) return null;
         try {
             if (category === "notes") {
                 // Pages double as folders — return the full personal-
@@ -1205,7 +1207,6 @@
                     items: ((resp && resp.items) || []).map((n) => ({
                         id: n.id,
                         title: n.title || "Untitled",
-                        meta: agoOrDateStr(n.updated_at),
                         parent_id: n.parent_id || null,
                         sort_order: n.sort_order || 0,
                     })),
@@ -1226,9 +1227,6 @@
                         .map((sh) => ({
                             id: sh.id,
                             title: sh.name || sh.id,
-                            meta: sh.chat_enabled === false
-                                ? "no chat"
-                                : (sh.persistence === "ephemeral" ? "ephemeral" : "persistent"),
                             chatEnabled: sh.chat_enabled !== false,
                         })),
                 };
@@ -1243,7 +1241,6 @@
                     items: ((resp && resp.items) || []).map((a) => ({
                         id: a.id,
                         title: a.name || "Untitled action",
-                        meta: a.enabled === false ? "paused" : (a.last_status || ""),
                     })),
                 };
             }
@@ -1265,7 +1262,6 @@
                     items: ((convsResp && convsResp.items) || []).map((c) => ({
                         id: c.id,
                         title: c.title || "New conversation",
-                        meta: agoOrDateStr(c.updated_at),
                         folder_id: c.folder_id || null,
                     })),
                 };
@@ -1281,26 +1277,13 @@
                     kind: "wiki",
                     books: ((resp && resp.items) || []).map((b) => ({
                         id: b.slug, title: b.name || b.slug,
-                        meta: agoOrDateStr(b.updated_at),
                     })),
                 };
             }
             return { kind: "flat", items: [] };
         } catch (e) {
-            return { kind: "flat", items: [] };
+            return null;
         }
-    }
-
-    function agoOrDateStr(iso) {
-        if (!iso) return "";
-        const t = new Date(iso).getTime();
-        if (!t) return "";
-        const diff = Date.now() - t;
-        if (diff < 60_000) return "now";
-        if (diff < 3_600_000) return Math.round(diff / 60_000) + "m";
-        if (diff < 86_400_000) return Math.round(diff / 3_600_000) + "h";
-        if (diff < 7 * 86_400_000) return Math.round(diff / 86_400_000) + "d";
-        return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     }
 
     async function toggleCategoryExpand(catRow) {
@@ -1330,7 +1313,7 @@
         childList.innerHTML = '<div class="sidebar-children-loading">Loading…</div>';
         catRow.insertAdjacentElement("afterend", childList);
 
-        const items = await fetchCategoryChildren(category);
+        const items = (await fetchCategoryChildren(category)) || { kind: "flat", items: [] };
         sidebarCatState.cache[category] = items;
         renderCategoryChildren(childList, category, items);
     }
@@ -1405,13 +1388,10 @@
         return s;
     }
 
-    // Builds the rows off the page and swaps them in only when the result
-    // differs from what the rail already shows. Clearing the host and
-    // rebuilding in place flashed the rail on every refresh, and refreshes
-    // follow every save. Comparing the rendered rows, rather than the data
-    // behind them, can't miss a change: expansion state and the cached
-    // page trees feed the render, and fingerprinting the data skipped
-    // real updates whenever one of those changed outside it.
+    // Builds the rows off the page, then keeps every row already in the rail
+    // that hasn't changed and inserts or removes only the ones that have.
+    // Refreshes follow every save, so anything replaced needlessly shows up
+    // as the rail flashing while you type.
     function renderCategoryChildren(host, category, data) {
         const next = document.createElement("div");
         // Back-compat: callers that still pass a bare array get the
@@ -1429,8 +1409,28 @@
         } else {
             renderFlatChildren(next, category, data.items || []);
         }
-        if (next.innerHTML === host.innerHTML) return;
-        host.replaceChildren(...next.childNodes);
+        reconcileRows(host, Array.from(next.childNodes));
+    }
+
+    // reconcileRows makes host's children match rows, reusing the existing
+    // node wherever its key is the same. A row's key (buildChildRow) covers
+    // everything its handlers close over, so a kept row never acts on stale
+    // data; other nodes (folder headers, "Empty") are keyed by their markup.
+    function reconcileRows(host, rows) {
+        const keyOf = (n) => n.railKey || (n.railKey = n.outerHTML);
+        const old = new Map();
+        for (const n of Array.from(host.childNodes)) {
+            const key = keyOf(n);
+            if (!old.has(key)) old.set(key, []);
+            old.get(key).push(n);
+        }
+        const want = rows.map((n) => (old.get(keyOf(n)) || []).shift() || n);
+        for (const spare of old.values()) spare.forEach((n) => n.remove());
+        let at = host.firstChild;
+        for (const n of want) {
+            if (n === at) at = at.nextSibling;
+            else host.insertBefore(n, at);
+        }
     }
 
     // renderWikiChildren paints the rail's wiki section: one row
@@ -1524,7 +1524,6 @@
                     id: kid.id,
                     title: kid.title || "(untitled)",
                     parent_id: kid.parent_id || null,
-                    meta: agoOrDateStr(kid.updated_at),
                     bookSlug,
                 };
                 host.appendChild(buildChildRow("wiki", item, depth, hasKids));
@@ -1551,6 +1550,8 @@
         const row = document.createElement("a");
         row.href = "#";
         row.className = "sidebar-child";
+        row.railKey = JSON.stringify([category, item, depth, hasChildren,
+            hasChildren && getSetFor(sidebarTreeExpanded, category).has(item.id)]);
         row.dataset.docId = item.id;
         row.dataset.category = category;
         if (depth > 0) row.dataset.depth = String(depth);
@@ -1598,10 +1599,7 @@
         const title = document.createElement("span");
         title.className = "sidebar-child-title";
         title.textContent = item.title;
-        const meta = document.createElement("span");
-        meta.className = "sidebar-child-meta";
-        meta.textContent = item.meta || "";
-        row.append(title, meta);
+        row.append(title);
         row.addEventListener("click", (e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -1919,6 +1917,7 @@
             const childList = document.querySelector('.sidebar-children[data-category="' + category + '"]');
             if (!childList) continue;
             const items = await fetchCategoryChildren(category);
+            if (!items) continue; // couldn't load: keep the rows it has
             sidebarCatState.cache[category] = items;
             renderCategoryChildren(childList, category, items);
         }

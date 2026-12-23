@@ -801,10 +801,10 @@ code {
 }
 .sidebar-child {
     display: grid;
-    /* Caret | title | meta. The caret slot is fixed-width so titles
+    /* Caret | title. The caret slot is fixed-width so titles
        align across rows with and without children (18px matches the
        enlarged .sidebar-tree-caret). */
-    grid-template-columns: 18px 1fr auto;
+    grid-template-columns: 18px 1fr;
     column-gap: 4px;
     align-items: center;
     padding: 0 10px 0 calc(10px + var(--depth, 0) * 14px);
@@ -829,9 +829,6 @@ code {
 .sidebar-child.is-active {
     background: var(--cat-soft);
     color: var(--fg-1);
-}
-.sidebar-child-meta {
-    display: none;
 }
 
 /* Tree caret on the left of each row. Always rendered so titles

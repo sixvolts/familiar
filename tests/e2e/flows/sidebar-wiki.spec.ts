@@ -657,3 +657,91 @@ test("autosaves leave the rail's rows in place", async ({ stack, browser, reques
         await ctx.close();
     }
 });
+
+// The rail still flashed about once a minute while editing: every row
+// carried an age label ("now", "3m") that CSS hides, and one label ticking
+// over rebuilt the whole section. A refresh that failed was worse, blanking
+// the section to "Nothing yet." Time passing and a failed refresh must leave
+// every row alone, and a real change must touch only the rows that changed.
+test("the rail replaces only the rows that changed", async ({ stack, browser, request }) => {
+    const user = await createTestUser({ role: "admin" });
+    const headers = { Cookie: user.cookieHeader, "Content-Type": "application/json" };
+    const bookName = `Still ${Date.now().toString(36)}`;
+    const book = await (await request.post(`${stack.workspaceURL}/console/api/books`, {
+        headers, data: { name: bookName },
+    })).json();
+    const makePage = async (title: string, slug = book.slug) => (await request.post(
+        `${stack.workspaceURL}/console/api/books/${slug}/pages`, { headers, data: { title, content: "body" } })).json();
+    await makePage("Alpha Page");
+    const middle = await makePage("Middle Page");
+    await makePage("Zulu Page");
+    await makePage("Quiet Note", "personal");
+
+    const ctx = await browser.newContext();
+    await attachSession(ctx, stack.workspaceURL, user);
+    const page = await ctx.newPage();
+    try {
+        await page.goto(stack.workspaceURL);
+        await expect(page.locator("#view-dashboard")).toBeVisible({ timeout: 15_000 });
+        const wikiRail = page.locator('.sidebar-children[data-category="wiki"]');
+        const notesRail = page.locator('.sidebar-children[data-category="notes"]');
+        await page.locator(".sidebar-cat-wiki .sidebar-row-chevron").click();
+        await wikiRail.locator("a.sidebar-child", { hasText: bookName }).locator(".sidebar-tree-caret").click();
+        await expect(wikiRail.locator("a.sidebar-child", { hasText: "Zulu Page" })).toBeVisible({ timeout: 10_000 });
+        await page.locator(".sidebar-cat-notes .sidebar-row-chevron").click();
+        await expect(notesRail.locator("a.sidebar-child", { hasText: "Quiet Note" })).toBeVisible({ timeout: 10_000 });
+
+        await page.evaluate(() => {
+            const w = window as any;
+            w.__gone = [];
+            const obs = new MutationObserver((muts) => {
+                for (const m of muts) for (const n of Array.from(m.removedNodes)) {
+                    if (n instanceof Element && n.matches(".sidebar-child")) {
+                        w.__gone.push(n.querySelector(".sidebar-child-title")!.textContent);
+                    }
+                }
+            });
+            document.querySelectorAll(".sidebar-children").forEach((el) => obs.observe(el, { childList: true }));
+        });
+        const gone = () => page.evaluate(() => (window as any).__gone);
+        const refresh = async () => {
+            await page.evaluate(() => window.dispatchEvent(new CustomEvent("familiar:notesChanged")));
+            await page.waitForTimeout(1000);
+        };
+
+        // Minutes pass, then a save refreshes the rail.
+        await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 5 * 60_000; });
+        await refresh();
+        expect(await gone(), "rows replaced because time passed").toEqual([]);
+
+        // A refresh that can't reach the server keeps what's there.
+        const lists = /\/console\/api\/books(\/personal\/pages.*)?$/;
+        await page.route(lists, (r) => r.abort());
+        await refresh();
+        expect(await gone(), "rows dropped by a failed refresh").toEqual([]);
+        await expect(notesRail.locator("a.sidebar-child", { hasText: "Quiet Note" })).toBeVisible();
+        await page.unroute(lists);
+
+        // A new page slots in; nobody else's row moves.
+        await makePage("Bravo Page");
+        await expect(wikiRail.locator("a.sidebar-child", { hasText: "Bravo Page" })).toBeVisible({ timeout: 10_000 });
+        expect(await gone(), "rows replaced by a new page").toEqual([]);
+
+        // A rename replaces that row and no other, and order follows.
+        const renamed = await request.patch(`${stack.workspaceURL}/console/api/books/${book.slug}/pages/${middle.slug}`, {
+            headers, data: { title: "Yankee Page" },
+        });
+        expect(renamed.ok(), await renamed.text()).toBeTruthy();
+        await expect(wikiRail.locator("a.sidebar-child", { hasText: "Yankee Page" })).toBeVisible({ timeout: 10_000 });
+        expect(await gone(), "rows replaced by a rename").toEqual(["Middle Page"]);
+        await expect(wikiRail.locator('.sidebar-child[data-depth="1"] .sidebar-child-title'))
+            .toHaveText(["Alpha Page", "Bravo Page", "Yankee Page", "Zulu Page"]);
+
+        // Kept rows still work.
+        await wikiRail.locator("a.sidebar-child", { hasText: "Alpha Page" }).click();
+        await expect(page.locator(".wiki-shell:visible .toastui-editor-ww-container .ProseMirror").first())
+            .toContainText("body", { timeout: 10_000 });
+    } finally {
+        await ctx.close();
+    }
+});
